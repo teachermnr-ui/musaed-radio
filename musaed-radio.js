@@ -50,21 +50,53 @@ export class Channel {
       }
     }
     if (this.members().length >= 100) return new Response('full', { status: 429 });
+    const isAdmin = !!(a && a === admin);
+    const mode = (await this.state.storage.get('mode')) || 'open';
+    const approved = (await this.state.storage.get('approved')) || [];
+    const pending = mode === 'approve' && !isAdmin && !approved.includes(m);
     const pair = new WebSocketPair();
     const [client, server] = Object.values(pair);
     this.state.acceptWebSocket(server);
-    server.serializeAttachment({ m, hello: null, call: false });
+    server.serializeAttachment({ m, hello: null, call: false, pending, admin: isAdmin });
+    if (pending) {
+      this.send(server, JSON.stringify({ t: 'pending' }));
+      this.toAdmins(JSON.stringify({ t: 'req', m }));
+      return new Response(null, { status: 101, webSocket: client });
+    }
+    this.admit(server, m, isAdmin, mode);
+    return new Response(null, { status: 101, webSocket: client });
+  }
+
+  toAdmins(data) {
+    for (const s of this.members()) {
+      const x = s.deserializeAttachment();
+      if (x && x.admin) this.send(s, data);
+    }
+  }
+
+  // يُدخل العضو إلى القناة فعلياً: يرسل له القائمة ويعلن انضمامه
+  admit(server, m, isAdmin, mode) {
     const ids = [];
     for (const s of this.members()) {
       const at = s.deserializeAttachment();
-      if (at && at.m !== m) {
+      if (at && at.m !== m && !at.pending) {
         ids.push(at.m);
         if (at.hello) this.send(server, JSON.stringify({ t: 'sec', m: at.m, e: at.hello }));
       }
     }
-    this.send(server, JSON.stringify({ t: 'list', ids, talk: this.talker ? this.talker.m : '', admin: !!(a && a === admin) }));
+    this.send(server, JSON.stringify({ t: 'list', ids, talk: this.talker ? this.talker.m : '', admin: isAdmin, mode }));
+    const me = server.deserializeAttachment() || {};
+    if (me.hello) this.bcast(server, JSON.stringify({ t: 'sec', m, e: me.hello }));
     this.bcast(server, JSON.stringify({ t: 'join', m }));
-    return new Response(null, { status: 101, webSocket: client });
+    if (isAdmin) {
+      for (const s of this.members()) {
+        const x = s.deserializeAttachment();
+        if (x && x.pending) {
+          this.send(server, JSON.stringify({ t: 'req', m: x.m }));
+          if (x.hello) this.send(server, JSON.stringify({ t: 'sec', m: x.m, e: x.hello, p: true }));
+        }
+      }
+    }
   }
 
   async webSocketMessage(ws, msg) {
@@ -76,12 +108,88 @@ export class Channel {
       } catch (_) {
         return;
       }
+      if (at.pending) {
+        // عضو بانتظار الموافقة: رسالة تعريفه وردوده تصل للمدير فقط
+        if (j.t === 'sec' && typeof j.e === 'string' && j.e.length < 4000) {
+          if (j.h) {
+            at.hello = j.e;
+            ws.serializeAttachment(at);
+          }
+          this.toAdmins(JSON.stringify({ t: 'sec', m: at.m, e: j.e, p: true }));
+        } else if (j.t === 'dm' && typeof j.e === 'string' && j.e.length < 2000) {
+          this.toAdmins(JSON.stringify({ t: 'dm', m: at.m, e: j.e }));
+        }
+        return;
+      }
       if (j.t === 'sec' && typeof j.e === 'string' && j.e.length < 4000) {
         if (j.h) {
           at.hello = j.e;
           ws.serializeAttachment(at);
         }
         this.bcast(ws, JSON.stringify({ t: 'sec', m: at.m, e: j.e }));
+      } else if (j.t === 'dm' && typeof j.e === 'string' && j.e.length < 2000) {
+        if (at.admin && j.m) {
+          const target = String(j.m).toLowerCase();
+          for (const s of this.members()) {
+            const x = s.deserializeAttachment();
+            if (x && x.m === target) this.send(s, JSON.stringify({ t: 'dm', m: at.m, e: j.e }));
+          }
+        } else if (!at.admin) {
+          this.toAdmins(JSON.stringify({ t: 'dm', m: at.m, e: j.e }));
+        }
+      } else if (j.t === 'mode' || j.t === 'accept' || j.t === 'reject') {
+        const admin = await this.state.storage.get('admin');
+        if (!admin || j.a !== admin) return;
+        if (j.t === 'mode') {
+          const v = j.v === 'approve' ? 'approve' : 'open';
+          await this.state.storage.put('mode', v);
+          const approved = (await this.state.storage.get('approved')) || [];
+          if (v === 'approve') {
+            // الأعضاء الموجودون الآن يبقون مقبولين
+            for (const s of this.members()) {
+              const x = s.deserializeAttachment();
+              if (x && !x.pending && !approved.includes(x.m)) approved.push(x.m);
+            }
+            await this.state.storage.put('approved', approved.slice(-300));
+          } else {
+            // رجع القبول المباشر: يدخل كل من ينتظر
+            for (const s of this.members()) {
+              const x = s.deserializeAttachment();
+              if (x && x.pending) {
+                x.pending = false;
+                s.serializeAttachment(x);
+                this.send(s, JSON.stringify({ t: 'ok' }));
+                this.admit(s, x.m, false, v);
+              }
+            }
+          }
+          this.toAdmins(JSON.stringify({ t: 'mode', v }));
+        } else {
+          const target = String(j.m || '').toLowerCase();
+          if (!/^[0-9a-f]{8}$/.test(target)) return;
+          for (const s of this.members()) {
+            const x = s.deserializeAttachment();
+            if (!x || x.m !== target || !x.pending) continue;
+            if (j.t === 'accept') {
+              const approved = (await this.state.storage.get('approved')) || [];
+              if (!approved.includes(target)) approved.push(target);
+              await this.state.storage.put('approved', approved.slice(-300));
+              x.pending = false;
+              s.serializeAttachment(x);
+              this.send(s, JSON.stringify({ t: 'ok' }));
+              this.admit(s, target, false, 'approve');
+            } else {
+              const banned = (await this.state.storage.get('banned')) || [];
+              if (!banned.includes(target)) banned.push(target);
+              await this.state.storage.put('banned', banned);
+              this.send(s, JSON.stringify({ t: 'rejected' }));
+              try {
+                s.close(4002, 'rejected');
+              } catch (_) {}
+            }
+          }
+          this.toAdmins(JSON.stringify({ t: 'reqdone', m: target }));
+        }
       } else if (j.t === 'ptt') {
         const now = Date.now();
         if (j.on) {
@@ -121,6 +229,7 @@ export class Channel {
       return;
     }
     // صوت مشفّر: يُمرَّر فقط من المتحدث الحالي أو من عضو في مكالمة
+    if (at.pending) return;
     const isTalker = this.talker && this.talker.m === at.m;
     if (!isTalker && !at.call) return;
     const idb = new TextEncoder().encode(at.m);
@@ -136,6 +245,10 @@ export class Channel {
     if (this.talker && this.talker.m === at.m) {
       this.talker = null;
       this.bcastAll(JSON.stringify({ t: 'talk', m: at.m, on: false }));
+    }
+    if (at.pending) {
+      this.toAdmins(JSON.stringify({ t: 'reqdone', m: at.m }));
+      return;
     }
     this.bcastAll(JSON.stringify({ t: 'left', m: at.m }));
   }
